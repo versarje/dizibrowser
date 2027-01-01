@@ -10,17 +10,31 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import androidx.core.app.NotificationCompat
+import java.io.BufferedReader
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.URL
 import java.util.Arrays
+import java.util.concurrent.ConcurrentHashMap
 
 class AdBlockVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var vpnThread: Thread? = null
+
+    // GitHub'dan indirilen engelli alan adları (Hızlı arama için Set)
+    private val blockedDomains = ConcurrentHashMap.newKeySet<String>()
+
+    // Kullanılacak GitHub / Hosts listeleri
+    private val blocklistUrls = listOf(
+        "https://adaway.org/hosts.txt",
+        "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/hosts/light.txt",
+        "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+    )
 
     companion object {
         const val ACTION_START = "com.versarje.adblockvpn.START"
@@ -28,8 +42,13 @@ class AdBlockVpnService : VpnService() {
         const val EXTRA_DNS = "EXTRA_DNS"
         private const val CHANNEL_ID = "adblock_vpn_channel"
         private const val NOTIFICATION_ID = 1001
+
         @Volatile
         var isRunning = false
+        @Volatile
+        var startTime: Long = 0L
+        @Volatile
+        var blockedCount: Int = 0
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -54,16 +73,18 @@ class AdBlockVpnService : VpnService() {
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification(primaryDns))
 
+        // Arka planda GitHub engelleme listelerini indir
+        Thread { loadBlocklists() }.start()
+
         try {
             val builder = Builder()
-                .setSession("AdBlock VPN")
+                .setSession("Kalkan DNS")
                 .addAddress("10.0.0.2", 32)
                 .addDnsServer(primaryDns)
                 .addRoute(primaryDns, 32)
-                .allowFamily(OsConstants.AF_INET6) // 5G / Wi-Fi IPv6 kilitlenmesini önler
+                .allowFamily(OsConstants.AF_INET6)
                 .setMtu(1500)
 
-            // Kendi uygulamamızı döngüden hariç tut
             try {
                 builder.addDisallowedApplication(packageName)
             } catch (_: Exception) {}
@@ -73,15 +94,16 @@ class AdBlockVpnService : VpnService() {
                 return
             }
             isRunning = true
+            startTime = System.currentTimeMillis()
+            blockedCount = 0
 
-            // Tüneldeki DNS paketlerini okuyup gerçek sunucuya ileten arka plan döngüsü
             vpnThread = Thread {
                 val fd = vpnInterface?.fileDescriptor ?: return@Thread
                 val input = FileInputStream(fd)
                 val output = FileOutputStream(fd)
                 val packet = ByteArray(32767)
                 val dnsSocket = DatagramSocket()
-                protect(dnsSocket) // Kendi soketimizi VPN tünelinden çıkar
+                protect(dnsSocket)
 
                 try {
                     val targetDnsAddress = InetAddress.getByName(primaryDns)
@@ -90,7 +112,6 @@ class AdBlockVpnService : VpnService() {
                         val length = input.read(packet)
                         if (length <= 0) continue
 
-                        // Sadece IPv4 (4) ve UDP (17) paketlerini işle
                         val version = (packet[0].toInt() shr 4) and 0x0F
                         val protocol = packet[9].toInt() and 0xFF
                         if (version != 4 || protocol != 17) continue
@@ -100,74 +121,33 @@ class AdBlockVpnService : VpnService() {
                         val dstPort = ((packet[udpOffset + 2].toInt() and 0xFF) shl 8) or
                                 (packet[udpOffset + 3].toInt() and 0xFF)
 
-                        // Port 53 (DNS) ise gerçek DNS sunucusuna ilet
                         if (dstPort == 53) {
                             val payloadOffset = udpOffset + 8
                             val payloadLen = length - payloadOffset
-                            if (payloadLen <= 0) continue
+                            if (payloadLen <= 12) continue
 
                             val dnsQuery = Arrays.copyOfRange(packet, payloadOffset, length)
-                            val sendPacket = DatagramPacket(
-                                dnsQuery,
-                                dnsQuery.size,
-                                targetDnsAddress,
-                                53
-                            )
-                            dnsSocket.send(sendPacket)
+                            val queriedDomain = extractDomainName(dnsQuery)
 
-                            val respBuffer = ByteArray(4096)
-                            val recvPacket = DatagramPacket(respBuffer, respBuffer.size)
-                            dnsSocket.receive(recvPacket)
+                            val dnsResponseBytes: ByteArray = if (queriedDomain != null && isBlocked(queriedDomain)) {
+                                blockedCount++
+                                buildBlockedDnsResponse(dnsQuery)
+                            } else {
+                                val sendPacket = DatagramPacket(dnsQuery, dnsQuery.size, targetDnsAddress, 53)
+                                dnsSocket.send(sendPacket)
 
-                            // Yanıt paketini oluşturup VPN arayüzüne geri yaz
-                            val respLen = ipHeaderLen + 8 + recvPacket.length
-                            val respPacket = ByteArray(respLen)
-                            System.arraycopy(packet, 0, respPacket, 0, ipHeaderLen + 8)
-
-                            // Kaynak ve hedef IP'leri yer değiştir
-                            System.arraycopy(packet, 16, respPacket, 12, 4)
-                            System.arraycopy(packet, 12, respPacket, 16, 4)
-                            // Kaynak ve hedef portları yer değiştir
-                            System.arraycopy(packet, udpOffset + 2, respPacket, udpOffset, 2)
-                            System.arraycopy(packet, udpOffset, respPacket, udpOffset + 2, 2)
-
-                            // Uzunlukları güncelle
-                            respPacket[2] = ((respLen shr 8) and 0xFF).toByte()
-                            respPacket[3] = (respLen and 0xFF).toByte()
-                            val udpLen = 8 + recvPacket.length
-                            respPacket[udpOffset + 4] = ((udpLen shr 8) and 0xFF).toByte()
-                            respPacket[udpOffset + 5] = (udpLen and 0xFF).toByte()
-
-                            // UDP Checksum alanını sıfırla (IPv4'te opsiyonel)
-                            respPacket[udpOffset + 6] = 0
-                            respPacket[udpOffset + 7] = 0
-
-                            // IPv4 Header Checksum hesapla (Android paketleri düşürmesin diye)
-                            respPacket[10] = 0
-                            respPacket[11] = 0
-                            var sum = 0
-                            for (i in 0 until ipHeaderLen step 2) {
-                                val word = ((respPacket[i].toInt() and 0xFF) shl 8) or
-                                        (respPacket[i + 1].toInt() and 0xFF)
-                                sum += word
+                                val respBuffer = ByteArray(4096)
+                                val recvPacket = DatagramPacket(respBuffer, respBuffer.size)
+                                dnsSocket.receive(recvPacket)
+                                Arrays.copyOf(recvPacket.data, recvPacket.length)
                             }
-                            while ((sum shr 16) > 0) {
-                                sum = (sum and 0xFFFF) + (sum shr 16)
-                            }
-                            val checksum = sum.inv() and 0xFFFF
-                            respPacket[10] = ((checksum shr 8) and 0xFF).toByte()
-                            respPacket[11] = (checksum and 0xFF).toByte()
 
-                            System.arraycopy(recvPacket.data, 0, respPacket, payloadOffset, recvPacket.length)
-                            output.write(respPacket)
+                            writeDnsResponsePacket(output, packet, ipHeaderLen, udpOffset, payloadOffset, dnsResponseBytes)
                         }
                     }
                 } catch (_: Exception) {
-                    // Bağlantı kesildiğinde veya thread durdurulduğunda sessizce çık
                 } finally {
-                    try {
-                        dnsSocket.close()
-                    } catch (_: Exception) {}
+                    try { dnsSocket.close() } catch (_: Exception) {}
                 }
             }
             vpnThread?.start()
@@ -176,17 +156,129 @@ class AdBlockVpnService : VpnService() {
         }
     }
 
+    // GitHub'dan hosts dosyalarını okuyup alan adlarını belleğe alır
+    private fun loadBlocklists() {
+        val tempSet = HashSet<String>()
+        for (urlStr in blocklistUrls) {
+            try {
+                val conn = URL(urlStr).openConnection()
+                conn.connectTimeout = 5000
+                conn.readTimeout = 8000
+                BufferedReader(InputStreamReader(conn.getInputStream())).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val trimmed = line?.trim() ?: continue
+                        if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+                        val parts = trimmed.split(Regex("\\s+"))
+                        if (parts.size >= 2 && (parts[0] == "0.0.0.0" || parts[0] == "127.0.0.1")) {
+                            val domain = parts[1].lowercase()
+                            if (domain != "localhost" && domain != "0.0.0.0") {
+                                tempSet.add(domain)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        blockedDomains.clear()
+        blockedDomains.addAll(tempSet)
+    }
+
+    // Alt alan adı dahil kara listede mi kontrol eder
+    private fun isBlocked(domain: String): Boolean {
+        val lower = domain.lowercase()
+        if (blockedDomains.contains(lower)) return true
+        var index = lower.indexOf('.')
+        while (index != -1 && index < lower.length - 1) {
+            val parent = lower.substring(index + 1)
+            if (blockedDomains.contains(parent)) return true
+            index = lower.indexOf('.', index + 1)
+        }
+        return false
+    }
+
+    // DNS sorgu paketinden alan adını çıkarır
+    private fun extractDomainName(dnsQuery: ByteArray): String? {
+        try {
+            val sb = StringBuilder()
+            var pos = 12
+            while (pos < dnsQuery.size) {
+                val len = dnsQuery[pos].toInt() and 0xFF
+                if (len == 0) break
+                if (pos + len >= dnsQuery.size) return null
+                if (sb.isNotEmpty()) sb.append('.')
+                for (i in 1..len) {
+                    sb.append(dnsQuery[pos + i].toInt().toChar())
+                }
+                pos += len + 1
+            }
+            return if (sb.isNotEmpty()) sb.toString() else null
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    // Engellenen domain için boş (0.0.0.0 / NXDOMAIN) DNS yanıtı üretir
+    private fun buildBlockedDnsResponse(query: ByteArray): ByteArray {
+        val resp = query.copyOf()
+        if (resp.size >= 12) {
+            resp[2] = (resp[2].toInt() or 0x80).toByte() // QR = 1 (Response)
+            resp[3] = 0x83.toByte() // RA = 1, RCODE = 3 (NXDOMAIN - Bulunamadı)
+        }
+        return resp
+    }
+
+    private fun writeDnsResponsePacket(
+        output: FileOutputStream,
+        origPacket: ByteArray,
+        ipHeaderLen: Int,
+        udpOffset: Int,
+        payloadOffset: Int,
+        dnsPayload: ByteArray
+    ) {
+        val respLen = ipHeaderLen + 8 + dnsPayload.size
+        val respPacket = ByteArray(respLen)
+        System.arraycopy(origPacket, 0, respPacket, 0, ipHeaderLen + 8)
+
+        System.arraycopy(origPacket, 16, respPacket, 12, 4)
+        System.arraycopy(origPacket, 12, respPacket, 16, 4)
+        System.arraycopy(origPacket, udpOffset + 2, respPacket, udpOffset, 2)
+        System.arraycopy(origPacket, udpOffset, respPacket, udpOffset + 2, 2)
+
+        respPacket[2] = ((respLen shr 8) and 0xFF).toByte()
+        respPacket[3] = (respLen and 0xFF).toByte()
+        val udpLen = 8 + dnsPayload.size
+        respPacket[udpOffset + 4] = ((udpLen shr 8) and 0xFF).toByte()
+        respPacket[udpOffset + 5] = (udpLen and 0xFF).toByte()
+
+        respPacket[udpOffset + 6] = 0
+        respPacket[udpOffset + 7] = 0
+
+        respPacket[10] = 0
+        respPacket[11] = 0
+        var sum = 0
+        for (i in 0 until ipHeaderLen step 2) {
+            val word = ((respPacket[i].toInt() and 0xFF) shl 8) or (respPacket[i + 1].toInt() and 0xFF)
+            sum += word
+        }
+        while ((sum shr 16) > 0) {
+            sum = (sum and 0xFFFF) + (sum shr 16)
+        }
+        val checksum = sum.inv() and 0xFFFF
+        respPacket[10] = ((checksum shr 8) and 0xFF).toByte()
+        respPacket[11] = (checksum and 0xFF).toByte()
+
+        System.arraycopy(dnsPayload, 0, respPacket, payloadOffset, dnsPayload.size)
+        output.write(respPacket)
+    }
+
     private fun stopVpn() {
         isRunning = false
-
+        startTime = 0L
         vpnThread?.interrupt()
         vpnThread = null
-
-        try {
-            vpnInterface?.close()
-        } catch (_: Exception) {}
+        try { vpnInterface?.close() } catch (_: Exception) {}
         vpnInterface = null
-
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -200,7 +292,7 @@ class AdBlockVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "AdBlock VPN Durumu",
+                "Kalkan DNS Durumu",
                 NotificationManager.IMPORTANCE_LOW
             )
             val manager = getSystemService(NotificationManager::class.java)
@@ -211,15 +303,12 @@ class AdBlockVpnService : VpnService() {
     private fun buildNotification(dns: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Reklam Engelleyici Aktif")
-            .setContentText("DNS: $dns • Arka planda korunuyor")
+            .setContentTitle("Kalkan DNS Aktif")
+            .setContentText("GitHub listeleri yüklü • DNS: $dns")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
