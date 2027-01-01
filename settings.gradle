@@ -1,0 +1,2 @@
+rootProject.name = "DiziBrowser"
+include ':app'
