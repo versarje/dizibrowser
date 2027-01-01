@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace 'com.versarje.dizibrowser'
+    namespace 'com.versarje.adblockvpn'
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.versarje.dizibrowser"
+        applicationId "com.versarje.adblockvpn"
         minSdk 24
         targetSdk 34
         versionCode 1
