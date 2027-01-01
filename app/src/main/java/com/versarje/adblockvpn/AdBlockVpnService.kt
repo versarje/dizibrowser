@@ -9,10 +9,17 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.util.Arrays
 
 class AdBlockVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var vpnThread: Thread? = null
 
     companion object {
         const val ACTION_START = "com.versarje.adblockvpn.START"
@@ -20,6 +27,7 @@ class AdBlockVpnService : VpnService() {
         const val EXTRA_DNS = "EXTRA_DNS"
         private const val CHANNEL_ID = "adblock_vpn_channel"
         private const val NOTIFICATION_ID = 1001
+        @Volatile
         var isRunning = false
     }
 
@@ -49,11 +57,8 @@ class AdBlockVpnService : VpnService() {
             val builder = Builder()
                 .setSession("AdBlock VPN")
                 .addAddress("10.0.0.2", 32)
-                // Sadece DNS sunucularını tünelden geçirir (hız kaybı olmaz)
                 .addDnsServer(primaryDns)
-                .addDnsServer("94.140.15.15")
                 .addRoute(primaryDns, 32)
-                .addRoute("94.140.15.15", 32)
                 .setMtu(1500)
 
             // Kendi uygulamamızı döngüden hariç tut
@@ -61,19 +66,111 @@ class AdBlockVpnService : VpnService() {
                 builder.addDisallowedApplication(packageName)
             } catch (_: Exception) {}
 
-            vpnInterface = builder.establish()
+            vpnInterface = builder.establish() ?: run {
+                stopVpn()
+                return
+            }
             isRunning = true
-        } catch (e: Exception) {
+
+            // Tüneldeki DNS paketlerini okuyup gerçek sunucuya ileten arka plan döngüsü
+            vpnThread = Thread {
+                val fd = vpnInterface?.fileDescriptor ?: return@Thread
+                val input = FileInputStream(fd)
+                val output = FileOutputStream(fd)
+                val packet = ByteArray(32767)
+                val dnsSocket = DatagramSocket()
+                protect(dnsSocket) // Kendi soketimizi VPN tünelinden çıkar
+
+                try {
+                    val targetDnsAddress = InetAddress.getByName(primaryDns)
+
+                    while (isRunning && !Thread.interrupted()) {
+                        val length = input.read(packet)
+                        if (length <= 0) continue
+
+                        // Sadece IPv4 (4) ve UDP (17) paketlerini işle
+                        val version = (packet[0].toInt() shr 4) and 0x0F
+                        val protocol = packet[9].toInt() and 0xFF
+                        if (version != 4 || protocol != 17) continue
+
+                        val ipHeaderLen = (packet[0].toInt() and 0x0F) * 4
+                        val udpOffset = ipHeaderLen
+                        val dstPort = ((packet[udpOffset + 2].toInt() and 0xFF) shl 8) or
+                                (packet[udpOffset + 3].toInt() and 0xFF)
+
+                        // Port 53 (DNS) ise gerçek DNS sunucusuna ilet
+                        if (dstPort == 53) {
+                            val payloadOffset = udpOffset + 8
+                            val payloadLen = length - payloadOffset
+                            if (payloadLen <= 0) continue
+
+                            val dnsQuery = Arrays.copyOfRange(packet, payloadOffset, length)
+                            val sendPacket = DatagramPacket(
+                                dnsQuery,
+                                dnsQuery.size,
+                                targetDnsAddress,
+                                53
+                            )
+                            dnsSocket.send(sendPacket)
+
+                            val respBuffer = ByteArray(4096)
+                            val recvPacket = DatagramPacket(respBuffer, respBuffer.size)
+                            dnsSocket.receive(recvPacket)
+
+                            // Yanıt paketini oluşturup VPN arayüzüne geri yaz
+                            val respLen = ipHeaderLen + 8 + recvPacket.length
+                            val respPacket = ByteArray(respLen)
+                            System.arraycopy(packet, 0, respPacket, 0, ipHeaderLen + 8)
+
+                            // Kaynak ve hedef IP'leri yer değiştir
+                            System.arraycopy(packet, 16, respPacket, 12, 4)
+                            System.arraycopy(packet, 12, respPacket, 16, 4)
+                            // Kaynak ve hedef portları yer değiştir
+                            System.arraycopy(packet, udpOffset + 2, respPacket, udpOffset, 2)
+                            System.arraycopy(packet, udpOffset, respPacket, udpOffset + 2, 2)
+
+                            // Uzunlukları güncelle
+                            respPacket[2] = ((respLen shr 8) and 0xFF).toByte()
+                            respPacket[3] = (respLen and 0xFF).toByte()
+                            val udpLen = 8 + recvPacket.length
+                            respPacket[udpOffset + 4] = ((udpLen shr 8) and 0xFF).toByte()
+                            respPacket[udpOffset + 5] = (udpLen and 0xFF).toByte()
+
+                            // Checksum alanlarını sıfırla
+                            respPacket[10] = 0
+                            respPacket[11] = 0
+                            respPacket[udpOffset + 6] = 0
+                            respPacket[udpOffset + 7] = 0
+
+                            System.arraycopy(recvPacket.data, 0, respPacket, payloadOffset, recvPacket.length)
+                            output.write(respPacket)
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Bağlantı kesildiğinde veya thread durdurulduğunda sessizce çık
+                } finally {
+                    try {
+                        dnsSocket.close()
+                    } catch (_: Exception) {}
+                }
+            }
+            vpnThread?.start()
+        } catch (_: Exception) {
             stopVpn()
         }
     }
 
     private fun stopVpn() {
+        isRunning = false
+
+        vpnThread?.interrupt()
+        vpnThread = null
+
         try {
             vpnInterface?.close()
         } catch (_: Exception) {}
         vpnInterface = null
-        isRunning = false
+
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
