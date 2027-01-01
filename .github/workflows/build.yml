@@ -1,4 +1,4 @@
-name: Build AdBlock VPN APK
+name: Build Signed Kalkan DNS APK
 
 on:
   push:
@@ -19,16 +19,23 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Generate Self-Signed Keystore
+        run: |
+          keytool -genkeypair -v -keystore release.keystore \
+            -alias kalkan_key -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass androidpass -keypass androidpass \
+            -dname "CN=KalkanDNS, OU=Dev, O=Versarje, L=Nigde, S=TR, C=TR"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.4'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Build Signed Release APK
+        run: gradle assembleRelease --stacktrace
 
-      - name: Upload APK
+      - name: Upload Signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: adblock-vpn-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: kalkan-dns-signed-apk
+          path: app/build/outputs/apk/release/app-release.apk
