@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import androidx.core.app.NotificationCompat
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -59,6 +60,7 @@ class AdBlockVpnService : VpnService() {
                 .addAddress("10.0.0.2", 32)
                 .addDnsServer(primaryDns)
                 .addRoute(primaryDns, 32)
+                .allowFamily(OsConstants.AF_INET6) // 5G / Wi-Fi IPv6 kilitlenmesini önler
                 .setMtu(1500)
 
             // Kendi uygulamamızı döngüden hariç tut
@@ -136,11 +138,25 @@ class AdBlockVpnService : VpnService() {
                             respPacket[udpOffset + 4] = ((udpLen shr 8) and 0xFF).toByte()
                             respPacket[udpOffset + 5] = (udpLen and 0xFF).toByte()
 
-                            // Checksum alanlarını sıfırla
-                            respPacket[10] = 0
-                            respPacket[11] = 0
+                            // UDP Checksum alanını sıfırla (IPv4'te opsiyonel)
                             respPacket[udpOffset + 6] = 0
                             respPacket[udpOffset + 7] = 0
+
+                            // IPv4 Header Checksum hesapla (Android paketleri düşürmesin diye)
+                            respPacket[10] = 0
+                            respPacket[11] = 0
+                            var sum = 0
+                            for (i in 0 until ipHeaderLen step 2) {
+                                val word = ((respPacket[i].toInt() and 0xFF) shl 8) or
+                                        (respPacket[i + 1].toInt() and 0xFF)
+                                sum += word
+                            }
+                            while ((sum shr 16) > 0) {
+                                sum = (sum and 0xFFFF) + (sum shr 16)
+                            }
+                            val checksum = sum.inv() and 0xFFFF
+                            respPacket[10] = ((checksum shr 8) and 0xFF).toByte()
+                            respPacket[11] = (checksum and 0xFF).toByte()
 
                             System.arraycopy(recvPacket.data, 0, respPacket, payloadOffset, recvPacket.length)
                             output.write(respPacket)
